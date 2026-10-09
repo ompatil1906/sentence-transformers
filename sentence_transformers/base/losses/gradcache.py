@@ -83,6 +83,47 @@ def _get_batch_size(sentence_feature: dict[str, Any]) -> int:
     )
 
 
+
+def _apply_stacked_media_ranges(
+    sentence_feature: dict[str, Any],
+    begin: int,
+    end: int,
+    custom_ranges: dict[str, tuple[int, int]],
+) -> None:
+    """Slice image-major tensors using per-sample image counts.
+
+    Qwen-style flattened ``pixel_values`` are handled via ``image_grid_thw``. Models such as
+    EmbeddingGemma 2 instead stack images on axis 0 (``num_images, max_patches, dim``) and emit
+    companions like ``image_position_ids`` on that same axis. Those must be sliced by image
+    count, not by sample index. One image per sample needs no special case: the generic batch
+    slice is only equivalent when every sample has exactly one image, which is not assumed here.
+    """
+    if "pixel_values" in custom_ranges:
+        return
+    counts = sentence_feature.get("num_images_per_sample")
+    pixel_values = sentence_feature.get("pixel_values")
+    if (
+        not isinstance(counts, torch.Tensor)
+        or not isinstance(pixel_values, torch.Tensor)
+        or pixel_values.ndim < 3
+        or counts.ndim != 1
+        or counts.shape[0] < end
+    ):
+        return
+    total_images = int(counts.sum().item())
+    if pixel_values.shape[0] != total_images:
+        return
+    cumsum_items = counts.cumsum(dim=0)
+    image_begin = 0 if begin == 0 else int(cumsum_items[begin - 1].item())
+    image_end = int(cumsum_items[end - 1].item())
+    custom_ranges["pixel_values"] = (image_begin, image_end)
+    for key, value in sentence_feature.items():
+        if key in custom_ranges or key in ("num_images_per_sample", "input_ids", "attention_mask"):
+            continue
+        if isinstance(value, torch.Tensor) and value.ndim >= 1 and value.shape[0] == total_images:
+            custom_ranges[key] = (image_begin, image_end)
+
+
 def _create_minibatch(sentence_feature: dict[str, Any], begin: int, end: int) -> dict[str, Any]:
     """Create a mini-batch from sentence features, handling padded, flattened, and VLM inputs.
 
@@ -132,6 +173,12 @@ def _create_minibatch(sentence_feature: dict[str, Any], begin: int, end: int) ->
             else:
                 token_begin, token_end = 0, 0
             custom_ranges[pixel_key] = (token_begin, token_end)
+
+        # Stacked (batch-first) visual tensors, e.g. EmbeddingGemma 2:
+        # ``pixel_values`` is ``(num_images, max_patches, dim)`` with no ``image_grid_thw``.
+        # Row-slicing that tensor uses the sample index as an image index, so a row with
+        # zero or several images gets the wrong patches. Slice by ``num_images_per_sample``.
+        _apply_stacked_media_ranges(sentence_feature, begin, end, custom_ranges)
 
         # Trim trailing padding columns so short-sequence mini-batches are not embedded at the full
         # batch width (see the docstring). Left padding is kept, to preserve length-derived positions.

@@ -560,3 +560,38 @@ class TestFlattenedMinibatchSlicing:
     def test_end_is_clamped_to_the_sequence_count(self) -> None:
         features = self._flattened([4, 6])
         assert _create_minibatch(features, 0, 99)["input_ids"].tolist() == [list(range(10))]
+
+
+def test_create_minibatch_slices_stacked_images_by_count() -> None:
+    """Stacked pixel_values (num_images, patches, dim) must follow per-sample image counts.
+
+    EmbeddingGemma 2 emits this layout and no image_grid_thw. Slicing axis 0 by sample index
+    hands a text-only row the previous image and a two-image row only one of its images.
+    """
+    # Samples own 1, 0, and 2 images. Three images total, so a sample slice is wrong.
+    counts = torch.tensor([1, 0, 2])
+    pixel_values = torch.arange(3 * 2 * 4).reshape(3, 2, 4)
+    image_position_ids = torch.arange(3 * 2 * 2).reshape(3, 2, 2)
+    feature = {
+        "input_ids": torch.arange(3 * 5).reshape(3, 5),
+        "attention_mask": torch.ones(3, 5, dtype=torch.long),
+        "pixel_values": pixel_values,
+        "image_position_ids": image_position_ids,
+        "num_images_per_sample": counts,
+    }
+
+    first = _create_minibatch(feature, 0, 1)
+    assert first["pixel_values"].shape == (1, 2, 4)
+    assert torch.equal(first["pixel_values"], pixel_values[:1])
+    assert torch.equal(first["image_position_ids"], image_position_ids[:1])
+    assert first["input_ids"].shape[0] == 1
+
+    text_only = _create_minibatch(feature, 1, 2)
+    assert text_only["pixel_values"].shape[0] == 0
+    assert text_only["image_position_ids"].shape[0] == 0
+    assert text_only["input_ids"].shape[0] == 1
+
+    two_images = _create_minibatch(feature, 2, 3)
+    assert two_images["pixel_values"].shape == (2, 2, 4)
+    assert torch.equal(two_images["pixel_values"], pixel_values[1:])
+    assert torch.equal(two_images["image_position_ids"], image_position_ids[1:])

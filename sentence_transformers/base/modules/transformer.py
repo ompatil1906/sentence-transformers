@@ -1414,9 +1414,16 @@ class Transformer(InputModule):
                 chat_template_kwargs=chat_template_kwargs,
             )
 
-        if num_images_per_sample is not None and "image_grid_thw" in processor_output:
+        # Grid layouts (Qwen-VL) and stacked layouts (EmbeddingGemma 2) both need per-sample
+        # counts. Stacked processors emit ``pixel_values`` of shape ``(num_images, ...)`` and
+        # no ``image_grid_thw``, so gating only on the grid dropped the counts those models need.
+        if num_images_per_sample is not None and (
+            "image_grid_thw" in processor_output or "pixel_values" in processor_output
+        ):
             processor_output["num_images_per_sample"] = torch.tensor(num_images_per_sample, dtype=torch.long)
-        if num_videos_per_sample is not None and "video_grid_thw" in processor_output:
+        if num_videos_per_sample is not None and (
+            "video_grid_thw" in processor_output or "pixel_values_videos" in processor_output
+        ):
             processor_output["num_videos_per_sample"] = torch.tensor(num_videos_per_sample, dtype=torch.long)
 
         if should_flatten:
